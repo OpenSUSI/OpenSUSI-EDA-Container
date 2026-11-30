@@ -118,6 +118,36 @@ EOF
                 echo "ERROR: platform/scripts/assemble_shuttle.py not found in workspace." >&2
                 return 2
             fi
+            # Ensure every merged project's verified IP62 MDP GDS is present (fetch from GCS or rebuild)
+            python3 - <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, "platform/scripts")
+from config_loader import load_design_and_pdk, load_yaml
+
+root = Path(".")
+alloc = load_yaml(root / "shuttle/allocation.yaml")
+for slot in alloc.get("slots", []):
+    pid = (slot.get("project_id") or "").strip()
+    if not pid or slot.get("status") != "merged":
+        continue
+    design, _, pdir = load_design_and_pdk(f"designs/{pid}", root)
+    mdp_file = design.get("signoff", {}).get("mdp", {}).get("file", f"IP62_{pid}.gds")
+    local_mdp = root / "output" / pid / "gds" / mdp_file
+    if local_mdp.is_file():
+        continue
+    sub_p = pdir / "submission.json"
+    fetched = False
+    if sub_p.is_file():
+        gcs_uri = (json.loads(sub_p.read_text()).get("gcs_uri") or "").rstrip("/")
+        if gcs_uri.startswith("gs://") and not gcs_uri.endswith("/local"):
+            local_mdp.parent.mkdir(parents=True, exist_ok=True)
+            rc = subprocess.run(["gcloud", "storage", "cp", f"{gcs_uri}/gds/{mdp_file}", str(local_mdp)]).returncode
+            fetched = (rc == 0 and local_mdp.is_file())
+    if not fetched:
+        print(f"Rebuilding merged project designs/{pid} for shuttle assembly...")
+        subprocess.check_call(["bash", "platform/flow/run_all.sh", "--project", f"designs/{pid}"])
+PY
             klayout -b -r platform/scripts/assemble_shuttle.py
             ;;
 
