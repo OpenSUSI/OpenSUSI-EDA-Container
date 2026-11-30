@@ -1,51 +1,174 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# OpenSUSI EDA Container Entrypoint
+# OpenSUSI EDA + AI Container Entrypoint (v0.2.0)
 #
-# Modes:
-#   1) Local / Interactive mode (default, when GCS_INPUT_URI is unset):
-#      Executes the passed command directly in WORKDIR (/work).
-#      Example:
-#        docker run --rm -v "$PWD:/work" opensusi-eda bash flow/run_all.sh
+# Execution Modes (controlled by FLOW_MODE and GCS_INPUT_URI):
 #
-#   2) GCP Cloud Batch mode (when GCS_INPUT_URI and GCS_OUTPUT_URI are set):
-#      - Downloads input snapshot tarball from GCS_INPUT_URI to local /work
-#      - Optionally downloads PDK overlay from GCS_PDK_URI (if provided)
-#      - Executes FLOW_CMD (default: "bash flow/run_all.sh") on local fast disk
-#      - Always uploads output/ (logs, reports, GDS, bundle) to GCS_OUTPUT_URI
-#        even on non-zero exit so CI/Gemini can diagnose failures.
+#   A. Direct / Interactive Command (GCS_INPUT_URI unset & FLOW_MODE unset):
+#      docker run --rm -v "$PWD:/work" opensusi-eda:v0.2.0 <command...>
+#
+#   B. Structured FLOW_MODE (works in BOTH Local Docker and GCP Cloud Batch):
+#      1) FLOW_MODE=signoff
+#         Deterministic non-AI EDA & 10-gate Sign-Off.
+#         - Aggregation Site (PROJECT_DIR set): bash platform/flow/run_all.sh --project "${PROJECT_DIR}"
+#         - Legacy Template (PROJECT_DIR unset): ${FLOW_CMD:-bash flow/run_all.sh}
+#
+#      2) FLOW_MODE=ai-design
+#         Headless Gemini CLI (Vertex AI IAM or GEMINI_API_KEY) + EDA loop inside container.
+#         - Requires PROJECT_DIR (e.g. designs/my_chip)
+#         - Reads .gemini/GEMINI.md, tools/versions.yaml, .gemini/skills/*/SKILL.md
+#         - Iterates until platform/flow/run_all.sh --project "${PROJECT_DIR}" passes all 10 gates
+#         - Captures structured telemetry in output/<id>/reports/ai_usage.json
+#
+#      3) FLOW_MODE=shuttle-assemble
+#         Official KLayout MPW shuttle reticle assembly (8x8 ALL_GDSII_MDP.gds + USERS.svg/USERS.md).
+#         - Runs klayout -b -r platform/scripts/assemble_shuttle.py
+#
+#   C. GCP Cloud Batch GCS Staging (when GCS_INPUT_URI and GCS_OUTPUT_URI are set):
+#      - Downloads repo snapshot from GCS_INPUT_URI to /work/job
+#      - Optionally mounts NDA PDK overlay from GCS_PDK_URI (read-only staging)
+#      - Executes selected FLOW_MODE (default: signoff)
+#      - Uploads sanitized outputs to GCS_OUTPUT_URI (and verified GDS to SUBMISSION_GCS_URI)
 # ==============================================================================
 set -euo pipefail
 
 export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+export GEMINI_TELEMETRY_ENABLED="${GEMINI_TELEMETRY_ENABLED:-false}"
 
+run_flow_mode() {
+    local mode="$1"
+    case "${mode}" in
+        signoff)
+            if [[ -n "${PROJECT_DIR:-}" && -f "platform/flow/run_all.sh" ]]; then
+                echo "=== [FLOW_MODE=signoff] Deterministic Aggregation Site Sign-Off (${PROJECT_DIR}) ==="
+                bash platform/flow/run_all.sh --project "${PROJECT_DIR}"
+            else
+                local cmd="${FLOW_CMD:-bash flow/run_all.sh}"
+                echo "=== [FLOW_MODE=signoff] Running: ${cmd} ==="
+                bash -lc "${cmd}"
+            fi
+            ;;
+
+        ai-design)
+            if [[ -z "${PROJECT_DIR:-}" ]]; then
+                echo "ERROR: FLOW_MODE=ai-design requires PROJECT_DIR (e.g. designs/my_chip)." >&2
+                return 2
+            fi
+            if ! command -v gemini >/dev/null 2>&1; then
+                echo "ERROR: 'gemini' CLI not found in container image." >&2
+                return 2
+            fi
+            if [[ "${GOOGLE_GENAI_USE_VERTEXAI:-false}" != "true" && -z "${GEMINI_API_KEY:-}" ]]; then
+                echo "ERROR: Configure Vertex AI (GOOGLE_GENAI_USE_VERTEXAI=true + GOOGLE_CLOUD_PROJECT) or GEMINI_API_KEY." >&2
+                return 2
+            fi
+
+            local project_id
+            project_id="$(basename "${PROJECT_DIR}")"
+            mkdir -p "output/${project_id}/logs" "output/${project_id}/reports"
+
+            local model="${GEMINI_MODEL:-gemini-2.5-pro}"
+            local instruction="${GEMINI_INSTRUCTION:-Implement the chip design from ${PROJECT_DIR}/docs/design-spec.md and achieve PASS across all 10 sign-off gates.}"
+
+            local prompt
+            prompt=$(cat <<EOF
+You are operating inside the OpenSUSI Aggregation Site container in headless autonomous mode.
+Target project directory: ${PROJECT_DIR}
+
+Mandatory rules:
+1. Read .gemini/GEMINI.md, tools/versions.yaml, and all relevant skills under .gemini/skills/*/SKILL.md before writing code.
+2. Read ${PROJECT_DIR}/docs/design-spec.md and ${PROJECT_DIR}/design.yaml.
+3. ONLY create or edit files inside ${PROJECT_DIR}/. NEVER edit .github/, tools/, .gemini/, platform/, shuttle/, or other designs/.
+4. Run 'bash platform/flow/run_all.sh --project ${PROJECT_DIR}' and iterate on RTL, constraints, or testbench until ${PROJECT_DIR}/reports/summary.json reports "overall_status": "PASS" across all 10 gates (rtl_sim, synth, gl_sim, floorplan, route, precheck, drc, lvs, mdp_ip62, sta).
+5. Never waive or bypass DRC, LVS, Precheck, or testbench failures.
+
+User instruction:
+${instruction}
+EOF
+)
+            echo "=== [FLOW_MODE=ai-design] Launching Headless Gemini CLI ==="
+            echo "  Project  : ${PROJECT_DIR}"
+            echo "  Model    : ${model}"
+            echo "  VertexAI : ${GOOGLE_GENAI_USE_VERTEXAI:-false} (project=${GOOGLE_CLOUD_PROJECT:-unset}, location=${GOOGLE_CLOUD_LOCATION:-global})"
+
+            set +e
+            gemini --model "${model}" \
+                   --yolo \
+                   --output-format json \
+                   -p "${prompt}" \
+                   > "output/${project_id}/reports/ai_usage.json" \
+                   2> "output/${project_id}/logs/gemini_agent.log"
+            local ai_rc=$?
+            set -e
+
+            echo "  Gemini CLI exited with code ${ai_rc}."
+            # Verify final deterministic sign-off state
+            if [[ -f "platform/flow/run_all.sh" ]]; then
+                echo "=== [FLOW_MODE=ai-design] Running Final Sign-Off Verification ==="
+                bash platform/flow/run_all.sh --project "${PROJECT_DIR}"
+            else
+                return "${ai_rc}"
+            fi
+            ;;
+
+        shuttle-assemble)
+            echo "=== [FLOW_MODE=shuttle-assemble] Running KLayout MPW Shuttle Assembly ==="
+            if [[ ! -f "platform/scripts/assemble_shuttle.py" ]]; then
+                echo "ERROR: platform/scripts/assemble_shuttle.py not found in workspace." >&2
+                return 2
+            fi
+            klayout -b -r platform/scripts/assemble_shuttle.py
+            ;;
+
+        *)
+            echo "ERROR: Unsupported FLOW_MODE '${mode}'. Expected: signoff | ai-design | shuttle-assemble." >&2
+            return 2
+            ;;
+    esac
+}
+
+# ------------------------------------------------------------------------------
+# Mode A / B (Local Docker execution when GCS_INPUT_URI is unset)
+# ------------------------------------------------------------------------------
 if [[ -z "${GCS_INPUT_URI:-}" ]]; then
-    # Local / direct execution mode
-    if [[ "$#" -eq 0 ]]; then
-        exec bash flow/run_all.sh
+    if [[ -n "${FLOW_MODE:-}" && "$#" -eq 0 ]]; then
+        run_flow_mode "${FLOW_MODE}"
+        exit $?
+    elif [[ "$#" -eq 0 ]]; then
+        if [[ -n "${PROJECT_DIR:-}" && -f "platform/flow/run_all.sh" ]]; then
+            exec bash platform/flow/run_all.sh --project "${PROJECT_DIR}"
+        elif [[ -f "flow/run_all.sh" ]]; then
+            exec bash flow/run_all.sh
+        else
+            echo "OpenSUSI EDA + AI Container (${OPENSUSI_EDA_CONTAINER_VERSION:-dev}). Set FLOW_MODE=signoff|ai-design|shuttle-assemble or pass a command."
+            exit 0
+        fi
     else
         exec "$@"
     fi
 fi
 
 # ------------------------------------------------------------------------------
-# GCP Cloud Batch Execution Mode
+# Mode C: GCP Cloud Batch Execution Mode (GCS_INPUT_URI set)
 # ------------------------------------------------------------------------------
 if [[ -z "${GCS_OUTPUT_URI:-}" ]]; then
     echo "ERROR: GCS_OUTPUT_URI must be set when GCS_INPUT_URI is specified." >&2
     exit 2
 fi
 
+EFFECTIVE_MODE="${FLOW_MODE:-signoff}"
 WORK_ROOT="${OPENSUSI_WORK_ROOT:-/work/job}"
 mkdir -p "${WORK_ROOT}"
 cd "${WORK_ROOT}"
 
 echo "========================================================================"
-echo " OpenSUSI EDA Container — GCP Cloud Batch Execution"
+echo " OpenSUSI EDA + AI Container — GCP Cloud Batch Execution"
 echo "   Container Version : ${OPENSUSI_EDA_CONTAINER_VERSION:-unknown}"
+echo "   Flow Mode         : ${EFFECTIVE_MODE}"
+echo "   Project Dir       : ${PROJECT_DIR:-<legacy root>}"
 echo "   Input URI         : ${GCS_INPUT_URI}"
-echo "   PDK URI           : ${GCS_PDK_URI:-<embedded in design repo>}"
+echo "   PDK URI           : ${GCS_PDK_URI:-<embedded in repo>}"
 echo "   Output URI        : ${GCS_OUTPUT_URI}"
 echo "========================================================================"
 
@@ -53,44 +176,65 @@ if [[ -f /etc/opensusi-eda-versions.json ]]; then
     cat /etc/opensusi-eda-versions.json
 fi
 
-echo "=== [Batch 1/4] Fetching input design snapshot from GCS ==="
+echo "=== [Batch 1/4] Fetching repository snapshot from GCS ==="
 gcloud storage cp "${GCS_INPUT_URI}" /tmp/input_repo.tar.gz
 tar -xzf /tmp/input_repo.tar.gz -C "${WORK_ROOT}"
 rm -f /tmp/input_repo.tar.gz
 
 if [[ -n "${GCS_PDK_URI:-}" ]]; then
     echo "=== [Batch 2/4] Fetching runtime PDK overlay from GCS ==="
-    mkdir -p "${WORK_ROOT}/pdk"
+    PDK_TARGET="${WORK_ROOT}/platform/pdk"
+    [[ ! -d "${WORK_ROOT}/platform" ]] && PDK_TARGET="${WORK_ROOT}/pdk"
+    mkdir -p "${PDK_TARGET}"
     if [[ "${GCS_PDK_URI}" == *.tar.gz || "${GCS_PDK_URI}" == *.tgz ]]; then
         gcloud storage cp "${GCS_PDK_URI}" /tmp/pdk_overlay.tar.gz
-        tar -xzf /tmp/pdk_overlay.tar.gz -C "${WORK_ROOT}/pdk"
+        tar -xzf /tmp/pdk_overlay.tar.gz -C "${PDK_TARGET}"
         rm -f /tmp/pdk_overlay.tar.gz
     else
-        gcloud storage cp -r "${GCS_PDK_URI%/}/*" "${WORK_ROOT}/pdk/"
+        gcloud storage cp -r "${GCS_PDK_URI%/}/*" "${PDK_TARGET}/"
     fi
 else
     echo "=== [Batch 2/4] Using PDK configured in repository ==="
 fi
 
-FLOW_CMD="${FLOW_CMD:-bash flow/run_all.sh}"
-echo "=== [Batch 3/4] Running EDA flow: ${FLOW_CMD} ==="
+echo "=== [Batch 3/4] Executing FLOW_MODE=${EFFECTIVE_MODE} ==="
 set +e
-bash -lc "${FLOW_CMD}"
+run_flow_mode "${EFFECTIVE_MODE}"
 FLOW_RC=$?
 set -e
 
-echo "=== [Batch 4/4] Uploading outputs to ${GCS_OUTPUT_URI} (flow exit=${FLOW_RC}) ==="
-mkdir -p "${WORK_ROOT}/output/reports"
-if [[ -f /etc/opensusi-eda-versions.json ]]; then
-    cp /etc/opensusi-eda-versions.json "${WORK_ROOT}/output/reports/eda_versions.json"
+echo "=== [Batch 4/4] Uploading sanitized outputs to ${GCS_OUTPUT_URI} (exit=${FLOW_RC}) ==="
+if [[ "${EFFECTIVE_MODE}" == "ai-design" && -n "${PROJECT_DIR:-}" && -d "${WORK_ROOT}/${PROJECT_DIR}" ]]; then
+    # Upload sanitized designer workspace back for PR commit (never upload raw NDA PDK)
+    gcloud storage cp -r "${WORK_ROOT}/${PROJECT_DIR}" "${GCS_OUTPUT_URI%/}/designs/" || true
+fi
+
+if [[ "${EFFECTIVE_MODE}" == "shuttle-assemble" ]]; then
+    for rel in output/shuttle shuttle/manifest.json USERS.md USERS.svg; do
+        if [[ -e "${WORK_ROOT}/${rel}" ]]; then
+            gcloud storage cp -r "${WORK_ROOT}/${rel}" "${GCS_OUTPUT_URI%/}/${rel}" || true
+        fi
+    done
 fi
 
 if [[ -d "${WORK_ROOT}/output" ]]; then
-    # Exclude heavy scratch work/ unless UPLOAD_WORK=true
+    # Strip transient work/ directories unless UPLOAD_WORK=true
     if [[ "${UPLOAD_WORK:-false}" != "true" ]]; then
-        rm -rf "${WORK_ROOT}/output/work"
+        find "${WORK_ROOT}/output" -type d -name work -exec rm -rf {} + 2>/dev/null || true
     fi
-    gcloud storage cp -r "${WORK_ROOT}/output/*" "${GCS_OUTPUT_URI%/}/" || true
+    gcloud storage cp -r "${WORK_ROOT}/output/*" "${GCS_OUTPUT_URI%/}/output/" || true
+fi
+
+# Promote immutable verified artifacts on clean-room signoff PASS
+if [[ "${EFFECTIVE_MODE}" == "signoff" && "${FLOW_RC}" -eq 0 && -n "${SUBMISSION_GCS_URI:-}" && -n "${PROJECT_DIR:-}" ]]; then
+    PROJECT_ID="$(basename "${PROJECT_DIR}")"
+    echo "=== Promoting verified artifacts to ${SUBMISSION_GCS_URI} ==="
+    if [[ -d "${WORK_ROOT}/output/${PROJECT_ID}/gds" ]]; then
+        gcloud storage cp -r "${WORK_ROOT}/output/${PROJECT_ID}/gds/*" "${SUBMISSION_GCS_URI%/}/gds/" || true
+    fi
+    if [[ -d "${WORK_ROOT}/output/${PROJECT_ID}/package" ]]; then
+        gcloud storage cp -r "${WORK_ROOT}/output/${PROJECT_ID}/package/*" "${SUBMISSION_GCS_URI%/}/package/" || true
+    fi
 fi
 
 echo "Batch job finished with exit code ${FLOW_RC}."

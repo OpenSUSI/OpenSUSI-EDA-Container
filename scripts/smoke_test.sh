@@ -1,18 +1,28 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Smoke test for OpenSUSI-EDA-Container
-# Verifies OpenROAD, Yosys, KLayout, iverilog/vvp, ngspice, and Python3
+# Smoke test for OpenSUSI-EDA-Container (v0.2.0)
+# Verifies OpenROAD, Yosys, KLayout, iverilog/vvp, ngspice, Python3, Node, Gemini CLI
 # ==============================================================================
 set -euo pipefail
 
-echo "=== Smoke Test: Checking EDA Tool Binaries ==="
+echo "=== Smoke Test: Checking EDA & AI Tool Binaries ==="
 for tool in openroad yosys iverilog vvp klayout ngspice python3; do
     command -v "${tool}" >/dev/null 2>&1 || { echo "FAIL: missing ${tool}" >&2; exit 1; }
     echo "  OK: $(command -v "${tool}")"
 done
 
+if command -v gemini >/dev/null 2>&1; then
+    echo "  OK: $(command -v node) ($(node --version))"
+    echo "  OK: $(command -v gemini) ($(gemini --version))"
+else
+    echo "  WARN: gemini CLI not installed in this image variant"
+fi
+
 echo "=== Smoke Test: Version Metadata ==="
 cat /etc/opensusi-eda-versions.json
+
+echo "=== Smoke Test: Entrypoint Syntax ==="
+bash -n /opt/opensusi/entrypoint.sh
 
 TMPD="$(mktemp -d)"
 trap 'rm -rf "${TMPD}"' EXIT
@@ -57,5 +67,11 @@ quit
 .end
 EOF
 ngspice -b "${TMPD}/rc.sp" | tee "${TMPD}/ngspice.log" | grep -q "v(out)"
+
+echo "=== Smoke Test: gemini CLI headless help ==="
+if command -v gemini >/dev/null 2>&1; then
+    gemini --help >/dev/null 2>&1
+    echo "  OK: gemini --help succeeded"
+fi
 
 echo "=== ALL SMOKE TESTS PASSED ==="

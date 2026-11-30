@@ -27,7 +27,14 @@ GCS_BUCKET=""
 EDA_CONTAINER_IMAGE=""
 BATCH_SERVICE_ACCOUNT=""
 GCS_PDK_URI=""
+SUBMISSION_GCS_URI=""
+FLOW_MODE="signoff"
+PROJECT_DIR=""
 FLOW_CMD="bash flow/run_all.sh"
+GEMINI_MODEL="gemini-2.5-pro"
+GOOGLE_GENAI_USE_VERTEXAI="true"
+GOOGLE_CLOUD_LOCATION="global"
+GEMINI_INSTRUCTION=""
 MACHINE_TYPE="e2-standard-4"
 CPU_MILLI="4000"
 MEMORY_MIB="14336"
@@ -47,7 +54,13 @@ while [[ "$#" -gt 0 ]]; do
         --image)           EDA_CONTAINER_IMAGE="$2"; shift 2 ;;
         --service-account) BATCH_SERVICE_ACCOUNT="$2"; shift 2 ;;
         --pdk-uri)         GCS_PDK_URI="$2"; shift 2 ;;
+        --submission-uri)  SUBMISSION_GCS_URI="$2"; shift 2 ;;
+        --mode)            FLOW_MODE="$2"; shift 2 ;;
+        --project-dir)     PROJECT_DIR="$2"; shift 2 ;;
         --flow-cmd)        FLOW_CMD="$2"; shift 2 ;;
+        --gemini-model)    GEMINI_MODEL="$2"; shift 2 ;;
+        --gemini-instruction) GEMINI_INSTRUCTION="$2"; shift 2 ;;
+        --vertex-location) GOOGLE_CLOUD_LOCATION="$2"; shift 2 ;;
         --machine-type)    MACHINE_TYPE="$2"; shift 2 ;;
         --cpu-milli)       CPU_MILLI="$2"; shift 2 ;;
         --memory-mib)      MEMORY_MIB="$2"; shift 2 ;;
@@ -113,7 +126,10 @@ else:
 ' "${REPO_ABS}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')"
 
 export EDA_CONTAINER_IMAGE CPU_MILLI MEMORY_MIB BOOT_DISK_MIB MAX_RETRY_COUNT
-export MAX_RUN_DURATION GCS_INPUT_URI GCS_OUTPUT_URI GCS_PDK_URI FLOW_CMD
+export MAX_RUN_DURATION GCS_INPUT_URI GCS_OUTPUT_URI GCS_PDK_URI SUBMISSION_GCS_URI FLOW_CMD
+export FLOW_MODE PROJECT_DIR GEMINI_MODEL GOOGLE_GENAI_USE_VERTEXAI GOOGLE_CLOUD_LOCATION GEMINI_INSTRUCTION
+export GOOGLE_CLOUD_PROJECT="${GCP_PROJECT}"
+export LABEL_MODE="${FLOW_MODE}"
 export MACHINE_TYPE PROVISIONING_MODEL BATCH_SERVICE_ACCOUNT LABEL_REPO LABEL_PDK
 
 python3 - "${TEMPLATE_JSON}" "${TMPD}/batch-job.json" <<'PY'

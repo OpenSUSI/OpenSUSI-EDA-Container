@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Emit pinned EDA tool versions as JSON (saved to /etc/opensusi-eda-versions.json)
+# Emit pinned EDA & AI tool versions as JSON (saved to /etc/opensusi-eda-versions.json)
 # ==============================================================================
 set -euo pipefail
 
-get_ver() {
-    local cmd="$1"
-    eval "${cmd}" 2>&1 | head -n 1 | tr -d '\r' || echo "unavailable"
-}
-
 python3 - <<'PY'
-import json, os, subprocess
+import json, os, shutil, subprocess
 
 def run(cmd):
     try:
@@ -32,7 +27,9 @@ data = {
         "iverilog": run("iverilog -V"),
         "ngspice": run("ngspice -v | grep -i ngspice | head -n 1"),
         "python3": run("python3 --version"),
-        "gcloud": run("gcloud --version | head -n 1") if os.system("command -v gcloud >/dev/null 2>&1") == 0 else "not-installed",
+        "node": run("node --version") if shutil.which("node") else "not-installed",
+        "gemini_cli": run("gemini --version") if shutil.which("gemini") else "not-installed",
+        "gcloud": run("gcloud --version | head -n 1") if shutil.which("gcloud") else "not-installed",
     },
 }
 print(json.dumps(data, indent=2))

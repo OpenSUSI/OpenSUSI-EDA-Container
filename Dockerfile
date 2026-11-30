@@ -1,21 +1,25 @@
 # ==============================================================================
-# OpenSUSI Standard Open-Source EDA Execution Container
-# Scope : Generic, PDK-agnostic, MPW-shuttle-agnostic EDA toolchain
-# Tools : OpenROAD (+ OpenSTA), Yosys, KLayout, Icarus Verilog, ngspice, Python
+# OpenSUSI Standard Open-Source EDA + AI Execution Container (v0.2.0)
+# Scope : Generic, PDK-agnostic, MPW-shuttle-agnostic EDA + Gemini CLI toolchain
+# Tools : OpenROAD (+ OpenSTA), Yosys, KLayout, Icarus Verilog, ngspice,
+#         Python 3, Node.js 22 LTS, @google/gemini-cli (Vertex AI), gcloud
 # Note  : Deliberately excludes PDK files and MPW shuttle frame integration
 #         assets, which vary per PDK and per MPW shuttle and are supplied at
-#         runtime by each design repository / PDK mount / MPW Aggregation stage.
+#         runtime by the Aggregation Site repository / GCS PDK mount.
 # ==============================================================================
 
 ARG BASE_IMAGE=openroad/orfs:latest
 FROM ${BASE_IMAGE}
 
-ARG IMAGE_VERSION=v0.1.0
+ARG IMAGE_VERSION=v0.2.0
 ARG KLAYOUT_VERSION=0.30.13
+ARG NODE_MAJOR=22
+ARG INSTALL_GEMINI_CLI=true
+ARG GEMINI_CLI_VERSION=latest
 ARG INSTALL_GCLOUD=true
 
-LABEL org.opencontainers.image.title="OpenSUSI Standard EDA Container" \
-      org.opencontainers.image.description="PDK-agnostic open-source EDA container (OpenROAD, Yosys, KLayout, iverilog, ngspice) for OpenSUSI x Google AI-Assisted Chip Design Platform" \
+LABEL org.opencontainers.image.title="OpenSUSI Standard EDA + AI Container" \
+      org.opencontainers.image.description="PDK-agnostic open-source EDA & Gemini CLI container (OpenROAD, Yosys, KLayout, iverilog, ngspice, gemini-cli) for OpenSUSI x Google Aggregation-Site Chip Design Platform" \
       org.opencontainers.image.version="${IMAGE_VERSION}" \
       org.opencontainers.image.licenses="Apache-2.0"
 
@@ -23,6 +27,7 @@ USER root
 ENV DEBIAN_FRONTEND=noninteractive \
     QT_QPA_PLATFORM=offscreen \
     XDG_RUNTIME_DIR=/tmp \
+    GEMINI_TELEMETRY_ENABLED=false \
     OPENSUSI_EDA_CONTAINER_VERSION="${IMAGE_VERSION}" \
     PATH="/OpenROAD-flow-scripts/tools/install/OpenROAD/bin:/OpenROAD-flow-scripts/tools/install/yosys/bin:/usr/local/bin:/usr/bin:/bin"
 
@@ -55,7 +60,22 @@ RUN set -eux; \
     rm -f "/tmp/${DEB}"; \
     rm -rf /var/lib/apt/lists/*
 
-# 3. Install Google Cloud CLI for GCP Cloud Batch GCS staging (optional)
+# 3. Install Node.js LTS & Google Gemini CLI (@google/gemini-cli) for remote Vertex AI chip design
+RUN set -eux; \
+    if [ "${INSTALL_GEMINI_CLI}" = "true" ]; then \
+        mkdir -p /etc/apt/keyrings; \
+        curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+            | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg; \
+        echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
+            > /etc/apt/sources.list.d/nodesource.list; \
+        apt-get update; \
+        apt-get install -y --no-install-recommends nodejs; \
+        npm install -g "@google/gemini-cli@${GEMINI_CLI_VERSION}"; \
+        npm cache clean --force; \
+        rm -rf /root/.npm /var/lib/apt/lists/*; \
+    fi
+
+# 4. Install Google Cloud CLI for GCP Cloud Batch GCS staging (optional)
 RUN set -eux; \
     if [ "${INSTALL_GCLOUD}" = "true" ]; then \
         curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg \
@@ -67,7 +87,7 @@ RUN set -eux; \
         rm -rf /var/lib/apt/lists/*; \
     fi
 
-# 4. Ensure standard symlinks in /usr/local/bin (works regardless of base PATH)
+# 5. Ensure standard symlinks in /usr/local/bin (works regardless of base PATH)
 RUN set -eux; \
     for bin_dir in \
         /OpenROAD-flow-scripts/tools/install/OpenROAD/bin \
@@ -81,7 +101,7 @@ RUN set -eux; \
         fi; \
     done
 
-# 5. Install OpenSUSI container helper scripts & record immutable tool versions
+# 6. Install OpenSUSI container helper scripts & record immutable tool versions
 COPY entrypoint.sh /opt/opensusi/entrypoint.sh
 COPY scripts/dump_versions.sh /opt/opensusi/scripts/dump_versions.sh
 COPY scripts/smoke_test.sh /opt/opensusi/scripts/smoke_test.sh
@@ -94,4 +114,4 @@ RUN chmod +x /opt/opensusi/entrypoint.sh \
 
 WORKDIR /work
 ENTRYPOINT ["/opt/opensusi/entrypoint.sh"]
-CMD ["bash", "flow/run_all.sh"]
+CMD []

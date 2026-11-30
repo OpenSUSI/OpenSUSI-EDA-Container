@@ -19,10 +19,18 @@
         "maxRunDuration": "${MAX_RUN_DURATION}",
         "environment": {
           "variables": {
+            "FLOW_MODE": "${FLOW_MODE}",
+            "PROJECT_DIR": "${PROJECT_DIR}",
             "GCS_INPUT_URI": "${GCS_INPUT_URI}",
             "GCS_OUTPUT_URI": "${GCS_OUTPUT_URI}",
             "GCS_PDK_URI": "${GCS_PDK_URI}",
-            "FLOW_CMD": "${FLOW_CMD}"
+            "SUBMISSION_GCS_URI": "${SUBMISSION_GCS_URI}",
+            "FLOW_CMD": "${FLOW_CMD}",
+            "GEMINI_MODEL": "${GEMINI_MODEL}",
+            "GOOGLE_GENAI_USE_VERTEXAI": "${GOOGLE_GENAI_USE_VERTEXAI}",
+            "GOOGLE_CLOUD_PROJECT": "${GOOGLE_CLOUD_PROJECT}",
+            "GOOGLE_CLOUD_LOCATION": "${GOOGLE_CLOUD_LOCATION}",
+            "GEMINI_INSTRUCTION": "${GEMINI_INSTRUCTION}"
           }
         }
       },
@@ -48,6 +56,7 @@
   },
   "labels": {
     "platform": "opensusi-eda",
+    "mode": "${LABEL_MODE}",
     "repo": "${LABEL_REPO}",
     "pdk": "${LABEL_PDK}"
   }
