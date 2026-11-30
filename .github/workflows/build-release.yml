@@ -70,7 +70,8 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          GHCR_IMG="ghcr.io/${{ github.repository_owner }}/opensusi-eda:${{ steps.ver.outputs.image_tag }}"
+          OWNER_LC="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          GHCR_IMG="ghcr.io/${OWNER_LC}/opensusi-eda:${{ steps.ver.outputs.image_tag }}"
           docker tag opensusi-eda:${{ steps.ver.outputs.image_tag }} "${GHCR_IMG}"
           docker push "${GHCR_IMG}"
 
