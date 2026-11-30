@@ -28,6 +28,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     QT_QPA_PLATFORM=offscreen \
     XDG_RUNTIME_DIR=/tmp \
     GEMINI_TELEMETRY_ENABLED=false \
+    GEMINI_CLI_TRUST_WORKSPACE=true \
     OPENSUSI_EDA_CONTAINER_VERSION="${IMAGE_VERSION}" \
     PATH="/OpenROAD-flow-scripts/tools/install/OpenROAD/bin:/OpenROAD-flow-scripts/tools/install/yosys/bin:/usr/local/bin:/usr/bin:/bin"
 

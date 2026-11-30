@@ -35,6 +35,7 @@ set -euo pipefail
 export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
 export GEMINI_TELEMETRY_ENABLED="${GEMINI_TELEMETRY_ENABLED:-false}"
+export GEMINI_CLI_TRUST_WORKSPACE="${GEMINI_CLI_TRUST_WORKSPACE:-true}"
 
 run_flow_mode() {
     local mode="$1"
@@ -92,21 +93,28 @@ EOF
             echo "  Model    : ${model}"
             echo "  VertexAI : ${GOOGLE_GENAI_USE_VERTEXAI:-false} (project=${GOOGLE_CLOUD_PROJECT:-unset}, location=${GOOGLE_CLOUD_LOCATION:-global})"
 
-            set +e
+            local ai_rc=0
             gemini --model "${model}" \
                    --yolo \
+                   --skip-trust \
                    --output-format json \
                    -p "${prompt}" \
                    > "output/${project_id}/reports/ai_usage.json" \
-                   2> "output/${project_id}/logs/gemini_agent.log"
-            local ai_rc=$?
-            set -e
+                   2> "output/${project_id}/logs/gemini_agent.log" || ai_rc=$?
 
             echo "  Gemini CLI exited with code ${ai_rc}."
+            if [[ "${ai_rc}" -ne 0 ]]; then
+                echo "=== Gemini CLI stderr (tail) ==="
+                tail -n 60 "output/${project_id}/logs/gemini_agent.log" || true
+                echo "=== Gemini CLI stdout (tail) ==="
+                tail -n 40 "output/${project_id}/reports/ai_usage.json" || true
+            fi
             # Verify final deterministic sign-off state
             if [[ -f "platform/flow/run_all.sh" ]]; then
                 echo "=== [FLOW_MODE=ai-design] Running Final Sign-Off Verification ==="
-                bash platform/flow/run_all.sh --project "${PROJECT_DIR}"
+                local flow_rc=0
+                bash platform/flow/run_all.sh --project "${PROJECT_DIR}" || flow_rc=$?
+                return "${flow_rc}"
             else
                 return "${ai_rc}"
             fi
@@ -228,10 +236,8 @@ else
 fi
 
 echo "=== [Batch 3/4] Executing FLOW_MODE=${EFFECTIVE_MODE} ==="
-set +e
-run_flow_mode "${EFFECTIVE_MODE}"
-FLOW_RC=$?
-set -e
+FLOW_RC=0
+run_flow_mode "${EFFECTIVE_MODE}" || FLOW_RC=$?
 
 echo "=== [Batch 4/4] Uploading sanitized outputs to ${GCS_OUTPUT_URI} (exit=${FLOW_RC}) ==="
 if [[ "${EFFECTIVE_MODE}" == "ai-design" && -n "${PROJECT_DIR:-}" && -d "${WORK_ROOT}/${PROJECT_DIR}" ]]; then
@@ -252,7 +258,7 @@ if [[ -d "${WORK_ROOT}/output" ]]; then
     if [[ "${UPLOAD_WORK:-false}" != "true" ]]; then
         find "${WORK_ROOT}/output" -type d -name work -exec rm -rf {} + 2>/dev/null || true
     fi
-    gcloud storage cp -r "${WORK_ROOT}/output/*" "${GCS_OUTPUT_URI%/}/output/" || true
+    gcloud storage cp -r "${WORK_ROOT}/output" "${GCS_OUTPUT_URI%/}/" || true
 fi
 
 # Promote immutable verified artifacts on clean-room signoff PASS
