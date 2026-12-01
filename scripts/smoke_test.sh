@@ -68,10 +68,15 @@ quit
 EOF
 ngspice -b "${TMPD}/rc.sp" | tee "${TMPD}/ngspice.log" | grep -q "v(out)"
 
-echo "=== Smoke Test: gemini CLI headless help ==="
+echo "=== Smoke Test: gemini & gemini-api CLI help ==="
 if command -v gemini >/dev/null 2>&1; then
     gemini --help >/dev/null 2>&1
     echo "  OK: gemini --help succeeded"
+fi
+if command -v gemini-api >/dev/null 2>&1; then
+    gemini-api --version
+    gemini-api environments connect --help >/dev/null 2>&1
+    echo "  OK: gemini-api environments connect --help succeeded"
 fi
 
 echo "=== ALL SMOKE TESTS PASSED ==="

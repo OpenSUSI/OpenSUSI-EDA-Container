@@ -1,8 +1,9 @@
 # ==============================================================================
-# OpenSUSI Standard Open-Source EDA + AI Execution Container (v0.2.0)
-# Scope : Generic, PDK-agnostic, MPW-shuttle-agnostic EDA + Gemini CLI toolchain
+# OpenSUSI Standard Open-Source EDA + AI Execution Container (v0.3.0)
+# Scope : Generic, PDK-agnostic, MPW-shuttle-agnostic EDA + Antigravity/Gemini toolchain
 # Tools : OpenROAD (+ OpenSTA), Yosys, KLayout, Icarus Verilog, ngspice,
-#         Python 3, Node.js 22 LTS, @google/gemini-cli (Vertex AI), gcloud
+#         Python 3, ripgrep, gemini-api CLI (Antigravity Self-Hosted Environment),
+#         Node.js 22 LTS, @google/gemini-cli (Vertex AI), gcloud
 # Note  : Deliberately excludes PDK files and MPW shuttle frame integration
 #         assets, which vary per PDK and per MPW shuttle and are supplied at
 #         runtime by the Aggregation Site repository / GCS PDK mount.
@@ -11,15 +12,17 @@
 ARG BASE_IMAGE=openroad/orfs:latest
 FROM ${BASE_IMAGE}
 
-ARG IMAGE_VERSION=v0.2.0
+ARG IMAGE_VERSION=v0.3.0
 ARG KLAYOUT_VERSION=0.30.13
 ARG NODE_MAJOR=22
 ARG INSTALL_GEMINI_CLI=true
 ARG GEMINI_CLI_VERSION=latest
+ARG INSTALL_GEMINI_API_CLI=true
+ARG GEMINI_API_CLI_VERSION=v0.5.0
 ARG INSTALL_GCLOUD=true
 
 LABEL org.opencontainers.image.title="OpenSUSI Standard EDA + AI Container" \
-      org.opencontainers.image.description="PDK-agnostic open-source EDA & Gemini CLI container (OpenROAD, Yosys, KLayout, iverilog, ngspice, gemini-cli) for OpenSUSI x Google Aggregation-Site Chip Design Platform" \
+      org.opencontainers.image.description="PDK-agnostic open-source EDA & Antigravity/Gemini container (OpenROAD, Yosys, KLayout, iverilog, ngspice, gemini-api, gemini-cli) for OpenSUSI x Google Aggregation-Site Chip Design Platform" \
       org.opencontainers.image.version="${IMAGE_VERSION}" \
       org.opencontainers.image.licenses="Apache-2.0"
 
@@ -45,6 +48,7 @@ RUN apt-get update && \
         ngspice \
         python3 \
         python3-yaml \
+        ripgrep \
         tar \
         wget && \
     rm -rf /var/lib/apt/lists/*
@@ -74,6 +78,22 @@ RUN set -eux; \
         npm install -g "@google/gemini-cli@${GEMINI_CLI_VERSION}"; \
         npm cache clean --force; \
         rm -rf /root/.npm /var/lib/apt/lists/*; \
+    fi
+
+# 3b. Install pinned google-gemini/gemini-api-cli for Antigravity Agent Self-Hosted Environments
+RUN set -eux; \
+    if [ "${INSTALL_GEMINI_API_CLI}" = "true" ]; then \
+        case "$(uname -m)" in \
+            x86_64|amd64) ARCH="x86_64" ;; \
+            aarch64|arm64) ARCH="arm64" ;; \
+            *) echo "Unsupported arch: $(uname -m)" >&2; exit 1 ;; \
+        esac; \
+        TGZ="gemini-api_Linux_${ARCH}.tar.gz"; \
+        URL="https://github.com/google-gemini/gemini-api-cli/releases/download/${GEMINI_API_CLI_VERSION}/${TGZ}"; \
+        curl -fsSL "${URL}" -o "/tmp/${TGZ}"; \
+        tar -xzf "/tmp/${TGZ}" -C /usr/local/bin gemini-api; \
+        chmod +x /usr/local/bin/gemini-api; \
+        rm -f "/tmp/${TGZ}"; \
     fi
 
 # 4. Install Google Cloud CLI for GCP Cloud Batch GCS staging (optional)

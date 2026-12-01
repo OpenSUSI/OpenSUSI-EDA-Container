@@ -120,6 +120,60 @@ EOF
             fi
             ;;
 
+        agy-worker)
+            if ! command -v gemini-api >/dev/null 2>&1; then
+                echo "ERROR: 'gemini-api' CLI not found in container image." >&2
+                return 2
+            fi
+            if [[ -z "${GEMINI_ENVIRONMENT_KEY:-}" ]]; then
+                echo "ERROR: FLOW_MODE=agy-worker requires GEMINI_ENVIRONMENT_KEY." >&2
+                return 2
+            fi
+            local root_dir="${AGY_ROOT_DIR:-${PWD}}"
+            local work_dir="${AGY_WORKDIR:-${root_dir}}"
+            local cmd_timeout="${AGY_COMMAND_TIMEOUT:-10m}"
+            echo "=== [FLOW_MODE=agy-worker] Connecting Self-Hosted Antigravity Environment ==="
+            echo "  Root Dir        : ${root_dir}"
+            echo "  Work Dir        : ${work_dir}"
+            echo "  Command Timeout : ${cmd_timeout}"
+            exec gemini-api environments connect \
+                --environment-key "${GEMINI_ENVIRONMENT_KEY}" \
+                --root-dir "${root_dir}" \
+                --workdir "${work_dir}" \
+                --command-timeout "${cmd_timeout}"
+            ;;
+
+        agy-design)
+            if [[ -z "${PROJECT_DIR:-}" ]]; then
+                echo "ERROR: FLOW_MODE=agy-design requires PROJECT_DIR (e.g. designs/my_chip)." >&2
+                return 2
+            fi
+            if ! command -v gemini-api >/dev/null 2>&1; then
+                echo "ERROR: 'gemini-api' CLI not found in container image." >&2
+                return 2
+            fi
+            if [[ -z "${GEMINI_API_KEY:-}" ]]; then
+                echo "ERROR: FLOW_MODE=agy-design requires GEMINI_API_KEY." >&2
+                return 2
+            fi
+            if [[ ! -f "platform/scripts/run_antigravity_agent.py" ]]; then
+                echo "ERROR: platform/scripts/run_antigravity_agent.py not found in workspace." >&2
+                return 2
+            fi
+            echo "=== [FLOW_MODE=agy-design] Launching Antigravity Agent (Self-Hosted Mode) ==="
+            local agy_rc=0
+            python3 platform/scripts/run_antigravity_agent.py \
+                --project "${PROJECT_DIR}" \
+                --local-worker || agy_rc=$?
+            if [[ -f "platform/flow/run_all.sh" ]]; then
+                echo "=== [FLOW_MODE=agy-design] Running Final Sign-Off Verification ==="
+                local flow_rc=0
+                bash platform/flow/run_all.sh --project "${PROJECT_DIR}" || flow_rc=$?
+                return "${flow_rc}"
+            fi
+            return "${agy_rc}"
+            ;;
+
         shuttle-assemble)
             echo "=== [FLOW_MODE=shuttle-assemble] Running KLayout MPW Shuttle Assembly ==="
             if [[ ! -f "platform/scripts/assemble_shuttle.py" ]]; then
@@ -160,7 +214,7 @@ PY
             ;;
 
         *)
-            echo "ERROR: Unsupported FLOW_MODE '${mode}'. Expected: signoff | ai-design | shuttle-assemble." >&2
+            echo "ERROR: Unsupported FLOW_MODE '${mode}'. Expected: signoff | ai-design | agy-design | agy-worker | shuttle-assemble." >&2
             return 2
             ;;
     esac
@@ -240,7 +294,7 @@ FLOW_RC=0
 run_flow_mode "${EFFECTIVE_MODE}" || FLOW_RC=$?
 
 echo "=== [Batch 4/4] Uploading sanitized outputs to ${GCS_OUTPUT_URI} (exit=${FLOW_RC}) ==="
-if [[ "${EFFECTIVE_MODE}" == "ai-design" && -n "${PROJECT_DIR:-}" && -d "${WORK_ROOT}/${PROJECT_DIR}" ]]; then
+if [[ ("${EFFECTIVE_MODE}" == "ai-design" || "${EFFECTIVE_MODE}" == "agy-design") && -n "${PROJECT_DIR:-}" && -d "${WORK_ROOT}/${PROJECT_DIR}" ]]; then
     # Upload sanitized designer workspace back for PR commit (never upload raw NDA PDK)
     gcloud storage cp -r "${WORK_ROOT}/${PROJECT_DIR}" "${GCS_OUTPUT_URI%/}/designs/" || true
 fi

@@ -29,6 +29,7 @@ data = {
         "python3": run("python3 --version"),
         "node": run("node --version") if shutil.which("node") else "not-installed",
         "gemini_cli": run("gemini --version") if shutil.which("gemini") else "not-installed",
+        "gemini_api_cli": run("gemini-api --version") if shutil.which("gemini-api") else "not-installed",
         "gcloud": run("gcloud --version | head -n 1") if shutil.which("gcloud") else "not-installed",
     },
 }
