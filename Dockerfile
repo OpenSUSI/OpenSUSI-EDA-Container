@@ -90,7 +90,7 @@ RUN set -eux; \
         esac; \
         TGZ="gemini-api_Linux_${ARCH}.tar.gz"; \
         URL="https://github.com/google-gemini/gemini-api-cli/releases/download/${GEMINI_API_CLI_VERSION}/${TGZ}"; \
-        curl -fsSL "${URL}" -o "/tmp/${TGZ}"; \
+        curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "${URL}" -o "/tmp/${TGZ}"; \
         tar -xzf "/tmp/${TGZ}" -C /usr/local/bin gemini-api; \
         chmod +x /usr/local/bin/gemini-api; \
         rm -f "/tmp/${TGZ}"; \
