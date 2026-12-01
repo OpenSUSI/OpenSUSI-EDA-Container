@@ -10,6 +10,27 @@
 # ==============================================================================
 
 ARG BASE_IMAGE=openroad/orfs:latest
+ARG GEMINI_API_CLI_VERSION=v0.5.0
+
+# ------------------------------------------------------------------------------
+# Stage 0: Build pinned gemini-api CLI with fix for google-gemini/gemini-api-cli#253
+# (v0.5.0 ignores event_type "function_call" in environments connect; remove patch once v0.5.1 ships)
+# ------------------------------------------------------------------------------
+FROM golang:1.25-bookworm AS gapi-builder
+ARG GEMINI_API_CLI_VERSION=v0.5.0
+ENV GOTOOLCHAIN=auto \
+    CGO_ENABLED=0
+RUN set -eux; \
+    git clone --depth 1 --branch "${GEMINI_API_CLI_VERSION}" \
+        https://github.com/google-gemini/gemini-api-cli.git /src; \
+    cd /src; \
+    sed -i 's/case "function_invocation":/case "function_invocation", "function_call":/' \
+        internal/cli/custom/envruntime/wire.go; \
+    grep -q 'case "function_invocation", "function_call":' internal/cli/custom/envruntime/wire.go; \
+    mkdir -p /out; \
+    go build -ldflags="-s -w -X main.version=${GEMINI_API_CLI_VERSION}+fix253" \
+        -o /out/gemini-api ./cmd/gemini-api
+
 FROM ${BASE_IMAGE}
 
 ARG IMAGE_VERSION=v0.3.0
@@ -80,21 +101,9 @@ RUN set -eux; \
         rm -rf /root/.npm /var/lib/apt/lists/*; \
     fi
 
-# 3b. Install pinned google-gemini/gemini-api-cli for Antigravity Agent Self-Hosted Environments
-RUN set -eux; \
-    if [ "${INSTALL_GEMINI_API_CLI}" = "true" ]; then \
-        case "$(uname -m)" in \
-            x86_64|amd64) ARCH="x86_64" ;; \
-            aarch64|arm64) ARCH="arm64" ;; \
-            *) echo "Unsupported arch: $(uname -m)" >&2; exit 1 ;; \
-        esac; \
-        TGZ="gemini-api_Linux_${ARCH}.tar.gz"; \
-        URL="https://github.com/google-gemini/gemini-api-cli/releases/download/${GEMINI_API_CLI_VERSION}/${TGZ}"; \
-        curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "${URL}" -o "/tmp/${TGZ}"; \
-        tar -xzf "/tmp/${TGZ}" -C /usr/local/bin gemini-api; \
-        chmod +x /usr/local/bin/gemini-api; \
-        rm -f "/tmp/${TGZ}"; \
-    fi
+# 3b. Install pinned google-gemini/gemini-api-cli (built with fix for issue #253)
+COPY --from=gapi-builder /out/gemini-api /usr/local/bin/gemini-api
+RUN chmod +x /usr/local/bin/gemini-api
 
 # 4. Install Google Cloud CLI for GCP Cloud Batch GCS staging (optional)
 RUN set -eux; \
