@@ -156,14 +156,22 @@ EOF
             project_id="$(basename "${PROJECT_DIR}")"
             mkdir -p "output/${project_id}/logs" "output/${project_id}/reports"
 
-            # Configure API-key provider when GEMINI_API_KEY is supplied (otherwise use ADC / Enterprise)
-            if [[ -n "${GEMINI_API_KEY:-}" && ! -f "${HOME}/.gemini/antigravity-cli/settings.json" ]]; then
-                mkdir -p "${HOME}/.gemini/antigravity-cli"
-                printf '{"modelProvider":"gemini"}\n' > "${HOME}/.gemini/antigravity-cli/settings.json"
-            fi
-
             local instruction="${AGY_INSTRUCTION:-Implement the chip design from ${PROJECT_DIR}/docs/design-spec.md and achieve PASS across all 10 sign-off gates.}"
             local print_timeout="${AGY_PRINT_TIMEOUT:-20m}"
+            local agy_args=(
+                --dangerously-skip-permissions
+                --output-format stream-json
+                --print-timeout "${print_timeout}"
+            )
+            if [[ -n "${AGY_MODEL:-}" ]]; then
+                agy_args+=(--model "${AGY_MODEL}")
+            fi
+            if [[ -n "${GEMINI_API_KEY:-}" ]]; then
+                agy_args+=(--settings '{"modelProvider":"gemini"}')
+            fi
+            if [[ "${AGY_SANDBOX:-false}" == "true" ]]; then
+                agy_args+=(--sandbox)
+            fi
             local prompt
             prompt=$(cat <<EOF
 You are operating inside the OpenSUSI Aggregation Site workspace via Antigravity CLI headless mode.
@@ -182,12 +190,10 @@ EOF
 )
             echo "=== [FLOW_MODE=agy-cli] Running Antigravity CLI Headless ==="
             echo "  Project       : ${PROJECT_DIR}"
+            echo "  Model         : ${AGY_MODEL:-<default>}"
             echo "  Print Timeout : ${print_timeout}"
             local agy_rc=0
-            agy -p "${prompt}" \
-                --dangerously-skip-permissions \
-                --output-format stream-json \
-                --print-timeout "${print_timeout}" \
+            agy -p "${prompt}" "${agy_args[@]}" \
                 2>&1 | tee "output/${project_id}/logs/agy_cli.jsonl" || agy_rc=$?
             echo "  agy CLI exited with code ${agy_rc}."
             if [[ -f "platform/flow/run_all.sh" ]]; then
