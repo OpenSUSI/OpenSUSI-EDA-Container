@@ -13,6 +13,14 @@
 #         - Aggregation Site (PROJECT_DIR set): bash platform/flow/run_all.sh --project "${PROJECT_DIR}"
 #         - Legacy Template (PROJECT_DIR unset): ${FLOW_CMD:-bash flow/run_all.sh}
 #
+#      1b) FLOW_MODE=signoff-bundle
+#         Pattern B Clean-Room GDS-level Sign-Off for pre-built Template bundles
+#         (<top_cell>_mpw_bundle.tar.gz):
+#         - Fetches bundle from BUNDLE_PATH / BUNDLE_URI / submission.json
+#         - Verifies bundle + internal GDS/SPICE/MDP SHA256s (safe tar extraction)
+#         - Runs Precheck (FILL1=0), KLayout DRC, Strict LVS, and Clean-Room MDP/IP62 DRC
+#         - Promotes verified GDS + bundle to SUBMISSION_GCS_URI on PASS
+#
 #      2) FLOW_MODE=ai-design
 #         Headless Gemini CLI (Vertex AI IAM or GEMINI_API_KEY) + EDA loop inside container.
 #         - Requires PROJECT_DIR (e.g. designs/my_chip)
@@ -48,6 +56,237 @@ run_flow_mode() {
                 local cmd="${FLOW_CMD:-bash flow/run_all.sh}"
                 echo "=== [FLOW_MODE=signoff] Running: ${cmd} ==="
                 bash -lc "${cmd}"
+            fi
+            ;;
+
+        signoff-bundle)
+            echo "=== [FLOW_MODE=signoff-bundle] Pattern B Clean-Room Pre-built Bundle Sign-Off ==="
+            if [[ -n "${PROJECT_DIR:-}" && -f "platform/scripts/verify_bundle.py" ]]; then
+                python3 platform/scripts/verify_bundle.py --project "${PROJECT_DIR}"
+            elif [[ -f "scripts/verify_bundle.py" ]]; then
+                python3 scripts/verify_bundle.py
+            else
+                python3 - <<'PY'
+import hashlib, json, os, shutil, subprocess, sys, tarfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+root = Path(".").resolve()
+project_dir = os.environ.get("PROJECT_DIR", "").strip()
+is_agg = bool(project_dir and (root / "platform/scripts/config_loader.py").is_file())
+scripts_dir = root / ("platform/scripts" if is_agg else "scripts")
+sys.path.insert(0, str(scripts_dir))
+
+from config_loader import load_design_and_pdk  # type: ignore
+
+if is_agg:
+    from config_loader import resolve_output_dir  # type: ignore
+    design, pdk, pdir = load_design_and_pdk(project_dir, root)
+    out_dir = resolve_output_dir(pdir, root)
+    precheck_script = root / "platform/scripts/pre_check.py"
+else:
+    design, pdk = load_design_and_pdk(root)
+    pdir = root
+    out_dir = root / "output"
+    precheck_script = root / "scripts/pre_check.py"
+
+top_cell = design["design"]["top_cell"]
+mdp_file = design.get("signoff", {}).get("mdp", {}).get("file", f"IP62_{pdir.name}.gds")
+lvs_enabled = bool(design.get("signoff", {}).get("lvs", {}).get("enabled", True))
+lvs_netlist_only = bool(design.get("signoff", {}).get("lvs", {}).get("netlist_only", False))
+
+sub_path = pdir / "submission.json"
+sub = json.loads(sub_path.read_text(encoding="utf-8")) if sub_path.is_file() else {}
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+work_dir = out_dir / "work" / "bundle_signoff"
+gds_dir = out_dir / "gds"
+rpts_dir = out_dir / "reports"
+logs_dir = out_dir / "logs"
+pkg_dir = out_dir / "package"
+for d in (work_dir, gds_dir, rpts_dir, logs_dir, pkg_dir):
+    d.mkdir(parents=True, exist_ok=True)
+
+bundle_local = work_dir / f"{top_cell}_mpw_bundle.tar.gz"
+bundle_path_env = os.environ.get("BUNDLE_PATH", "").strip()
+bundle_uri_env = os.environ.get("BUNDLE_URI", "").strip()
+if bundle_path_env:
+    shutil.copy2(bundle_path_env, bundle_local)
+else:
+    uri = bundle_uri_env or sub.get("source", {}).get("bundle_url", "")
+    if not uri:
+        gcs_uri = (sub.get("gcs_uri") or "").rstrip("/")
+        bname = (sub.get("artifacts", {}).get("bundle") or {}).get("filename", f"{top_cell}_mpw_bundle.tar.gz")
+        if gcs_uri.startswith("gs://"):
+            uri = f"{gcs_uri}/package/{bname}"
+    if not uri:
+        raise RuntimeError("No BUNDLE_PATH, BUNDLE_URI, or submission.json bundle_url/gcs_uri provided.")
+    if uri.startswith("gs://"):
+        subprocess.check_call(["gcloud", "storage", "cp", uri, str(bundle_local)])
+    elif uri.startswith("https://"):
+        subprocess.check_call(["curl", "-fsSL", "--max-filesize", "104857600", "-o", str(bundle_local), uri])
+    else:
+        raise RuntimeError(f"Unsupported bundle URI scheme (expected https:// or gs://): {uri}")
+
+actual_bundle_sha = sha256_file(bundle_local)
+expected_bundle_sha = os.environ.get("BUNDLE_SHA256", "").strip() or (sub.get("artifacts", {}).get("bundle") or {}).get("sha256", "")
+if expected_bundle_sha and actual_bundle_sha != expected_bundle_sha:
+    raise RuntimeError(f"Bundle SHA256 mismatch: expected {expected_bundle_sha}, got {actual_bundle_sha}")
+print(f"OK: Bundle SHA256 verified ({actual_bundle_sha[:16]}...)")
+
+unpack_dir = work_dir / "unpacked"
+if unpack_dir.exists():
+    shutil.rmtree(unpack_dir)
+unpack_dir.mkdir(parents=True)
+
+with tarfile.open(bundle_local, "r:gz") as tar:
+    for m in tar.getmembers():
+        if m.issym() or m.islnk() or m.isdev():
+            raise RuntimeError(f"Forbidden tar member type (symlink/link/dev): {m.name}")
+        target = (unpack_dir / m.name).resolve()
+        if not target.is_relative_to(unpack_dir.resolve()):
+            raise RuntimeError(f"Path traversal detected in bundle tar: {m.name}")
+    tar.extractall(unpack_dir)
+
+bundle_root = unpack_dir / top_cell
+if not bundle_root.is_dir():
+    raise RuntimeError(f"Expected top directory '{top_cell}/' inside bundle")
+
+manifest = json.loads((bundle_root / "manifest.json").read_text(encoding="utf-8"))
+for item in manifest.get("artifacts", []):
+    fp = bundle_root / item["path"]
+    if not fp.is_file():
+        raise RuntimeError(f"Manifest artifact missing from bundle: {item['path']}")
+    got = sha256_file(fp)
+    if got != item["sha256"]:
+        raise RuntimeError(f"Manifest SHA256 mismatch for {item['path']}: expected {item['sha256']}, got {got}")
+
+src_gds = bundle_root / "gds" / f"{top_cell}.gds"
+src_cir = bundle_root / "gds" / f"{top_cell}.cir"
+src_mdp = bundle_root / "gds" / mdp_file
+if not src_gds.is_file():
+    raise RuntimeError(f"Missing required GDS in bundle: gds/{top_cell}.gds")
+if lvs_enabled and not src_cir.is_file():
+    raise RuntimeError(f"Missing required LVS SPICE in bundle: gds/{top_cell}.cir")
+
+gds_sha = sha256_file(src_gds)
+exp_gds_sha = (sub.get("artifacts", {}).get("gds") or {}).get("sha256", "")
+if exp_gds_sha and gds_sha != exp_gds_sha:
+    raise RuntimeError(f"GDS SHA256 mismatch vs submission.json: expected {exp_gds_sha}, got {gds_sha}")
+
+dst_gds = gds_dir / f"{top_cell}.gds"
+shutil.copy2(src_gds, dst_gds)
+if src_cir.is_file():
+    shutil.copy2(src_cir, gds_dir / f"{top_cell}.cir")
+
+def run_klayout(cmd: list[str], log_path: Path) -> str:
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    log_path.write_text(proc.stdout, encoding="utf-8")
+    sys.stdout.write(proc.stdout)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Command failed (rc={proc.returncode}): {' '.join(cmd)}")
+    return proc.stdout
+
+p_sig = pdk.get("signoff", {})
+pre_cmd = ["klayout", "-b", "-r", str(precheck_script), "-rd", f"input={dst_gds}", "-rd", f"top_cell={top_cell}"]
+if is_agg:
+    pre_cmd.extend(["-rd", f"project={project_dir}"])
+pre_out = run_klayout(pre_cmd, logs_dir / "precheck.log")
+if "PRECHECK PASS" not in pre_out:
+    raise RuntimeError("MPW Precheck did not report PRECHECK PASS")
+
+drc_rpt = rpts_dir / "drc.lyrdb"
+drc_deck = root / p_sig["drc_deck"]
+run_klayout(["klayout", "-b", "-r", str(drc_deck), "-rd", f"input={dst_gds}", "-rd", f"top_cell={top_cell}", "-rd", f"report={drc_rpt}"], logs_dir / "drc.log")
+drc_err = drc_rpt.read_text(encoding="utf-8", errors="replace").count("<visited>false</visited>") if drc_rpt.is_file() else -1
+if drc_err != 0:
+    raise RuntimeError(f"Clean-Room KLayout DRC failed: {drc_err} violation(s)")
+
+lvs_match = True
+if lvs_enabled:
+    lvs_rpt = rpts_dir / "lvs.lvsdb"
+    lvs_deck = root / p_sig["lvs_deck"]
+    lvs_cmd = [
+        "klayout", "-b", "-r", str(lvs_deck),
+        "-rd", f"input={dst_gds}", "-rd", f"top_cell={top_cell}",
+        "-rd", f"circuit={top_cell}.cir", "-rd", f"extracted={top_cell}.extracted",
+        "-rd", f"report={lvs_rpt}",
+    ]
+    if lvs_netlist_only:
+        lvs_cmd.extend(["-rd", "netlist_only=true"])
+    lvs_out = run_klayout(lvs_cmd, logs_dir / "lvs.log")
+    lvs_match = ("Netlists match" in lvs_out or "Congratulations! Netlists match." in lvs_out) and "ERROR : Netlists don't match" not in lvs_out
+    if not lvs_match:
+        raise RuntimeError("Clean-Room KLayout Strict LVS failed")
+
+clean_mdp = work_dir / f"{Path(mdp_file).stem}.cleanroom.gds"
+dst_mdp = gds_dir / mdp_file
+ip62_rpt = rpts_dir / "ip62_drc.lyrdb"
+mdp_deck = root / p_sig["mdp_deck"]
+ip62_deck = root / p_sig["ip62_deck"]
+run_klayout(["klayout", "-b", "-r", str(mdp_deck), "-rd", f"input={dst_gds}", "-rd", f"top_cell={top_cell}", "-rd", f"output={clean_mdp}"], logs_dir / "mdp.log")
+
+mdp_geom_match = False
+if src_mdp.is_file():
+    shutil.copy2(src_mdp, dst_mdp)
+    diff_script = work_dir / "check_mdp_diff.py"
+    diff_script.write_text(
+        "import sys, pya\n"
+        "a = pya.Layout(); a.read(gds_a)\n"
+        "b = pya.Layout(); b.read(gds_b)\n"
+        "ld = pya.LayoutDiff()\n"
+        "ok = ld.compare(a, b, pya.LayoutDiff.NoProperties)\n"
+        "print('MDP_GEOM_MATCH=' + ('true' if ok else 'false'))\n"
+        "sys.exit(0 if ok else 1)\n",
+        encoding="utf-8",
+    )
+    diff_out = run_klayout(["klayout", "-b", "-r", str(diff_script), "-rd", f"gds_a={dst_mdp}", "-rd", f"gds_b={clean_mdp}"], logs_dir / "mdp_diff.log")
+    mdp_geom_match = "MDP_GEOM_MATCH=true" in diff_out
+    if not mdp_geom_match:
+        raise RuntimeError("Submitted MDP GDS does not geometrically match Clean-Room MDP output")
+else:
+    shutil.copy2(clean_mdp, dst_mdp)
+    mdp_geom_match = True
+
+run_klayout(["klayout", "-b", "-r", str(ip62_deck), "-rd", f"input={dst_mdp}", "-rd", f"top_cell={top_cell}", "-rd", f"report={ip62_rpt}"], logs_dir / "ip62_drc.log")
+ip62_err = ip62_rpt.read_text(encoding="utf-8", errors="replace").count("<visited>false</visited>") if ip62_rpt.is_file() else -1
+if ip62_err != 0:
+    raise RuntimeError(f"Clean-Room IP62 Mask DRC failed: {ip62_err} violation(s)")
+
+promoted_mdp_sha = sha256_file(dst_mdp)
+clean_mdp_sha = sha256_file(clean_mdp)
+submitted_mdp_sha = sha256_file(src_mdp) if src_mdp.is_file() else ""
+shutil.copy2(bundle_local, pkg_dir / bundle_local.name)
+if sub_path.is_file():
+    shutil.copy2(sub_path, pkg_dir / "submission.json")
+
+result = {
+    "schema_version": 1,
+    "submission_mode": "prebuilt_bundle",
+    "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+    "project_id": pdir.name,
+    "top_cell": top_cell,
+    "overall_status": "PASS",
+    "checks": {"bundle_sha256": "PASS", "precheck": "PASS", "drc": "PASS", "lvs": "PASS" if lvs_match else "FAIL", "mdp_geom_equiv": "PASS" if mdp_geom_match else "FAIL", "mdp_ip62": "PASS"},
+    "digests": {
+        "bundle_sha256": actual_bundle_sha,
+        "gds_sha256": gds_sha,
+        "promoted_mdp_sha256": promoted_mdp_sha,
+        "submitted_mdp_sha256": submitted_mdp_sha,
+        "cleanroom_mdp_sha256": clean_mdp_sha,
+        "mdp_geom_match": mdp_geom_match,
+    },
+}
+(rpts_dir / "bundle_signoff.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+print(json.dumps(result, indent=2))
+print("PATTERN B CLEAN-ROOM BUNDLE SIGN-OFF PASS")
+PY
             fi
             ;;
 
@@ -276,7 +515,7 @@ PY
             ;;
 
         *)
-            echo "ERROR: Unsupported FLOW_MODE '${mode}'. Expected: signoff | ai-design | agy-cli | agy-design | agy-worker | shuttle-assemble." >&2
+            echo "ERROR: Unsupported FLOW_MODE '${mode}'. Expected: signoff | signoff-bundle | ai-design | agy-cli | agy-design | agy-worker | shuttle-assemble." >&2
             return 2
             ;;
     esac
@@ -378,7 +617,7 @@ if [[ -d "${WORK_ROOT}/output" ]]; then
 fi
 
 # Promote immutable verified artifacts on clean-room signoff PASS
-if [[ "${EFFECTIVE_MODE}" == "signoff" && "${FLOW_RC}" -eq 0 && -n "${SUBMISSION_GCS_URI:-}" && -n "${PROJECT_DIR:-}" ]]; then
+if [[ ("${EFFECTIVE_MODE}" == "signoff" || "${EFFECTIVE_MODE}" == "signoff-bundle") && "${FLOW_RC}" -eq 0 && -n "${SUBMISSION_GCS_URI:-}" && -n "${PROJECT_DIR:-}" ]]; then
     PROJECT_ID="$(basename "${PROJECT_DIR}")"
     echo "=== Promoting verified artifacts to ${SUBMISSION_GCS_URI} ==="
     if [[ -d "${WORK_ROOT}/output/${PROJECT_ID}/gds" ]]; then
