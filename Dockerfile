@@ -33,17 +33,18 @@ RUN set -eux; \
 
 FROM ${BASE_IMAGE}
 
-ARG IMAGE_VERSION=v0.3.0
+ARG IMAGE_VERSION=v0.4.0
 ARG KLAYOUT_VERSION=0.30.13
 ARG NODE_MAJOR=22
-ARG INSTALL_GEMINI_CLI=true
+ARG INSTALL_GEMINI_CLI=false
 ARG GEMINI_CLI_VERSION=latest
 ARG INSTALL_GEMINI_API_CLI=true
 ARG GEMINI_API_CLI_VERSION=v0.5.0
+ARG INSTALL_AGY_CLI=true
 ARG INSTALL_GCLOUD=true
 
 LABEL org.opencontainers.image.title="OpenSUSI Standard EDA + AI Container" \
-      org.opencontainers.image.description="PDK-agnostic open-source EDA & Antigravity/Gemini container (OpenROAD, Yosys, KLayout, iverilog, ngspice, gemini-api, gemini-cli) for OpenSUSI x Google Aggregation-Site Chip Design Platform" \
+      org.opencontainers.image.description="PDK-agnostic open-source EDA & Antigravity container (OpenROAD, Yosys, KLayout, iverilog, ngspice, agy CLI, gemini-api) for OpenSUSI x Google Aggregation-Site Chip Design Platform" \
       org.opencontainers.image.version="${IMAGE_VERSION}" \
       org.opencontainers.image.licenses="Apache-2.0"
 
@@ -104,6 +105,16 @@ RUN set -eux; \
 # 3b. Install pinned google-gemini/gemini-api-cli (built with fix for issue #253)
 COPY --from=gapi-builder /out/gemini-api /usr/local/bin/gemini-api
 RUN chmod +x /usr/local/bin/gemini-api
+
+# 3c. Install official Google Antigravity CLI (`agy`) for Headless OpenEDA & ClosedEDA execution
+RUN set -eux; \
+    if [ "${INSTALL_AGY_CLI}" = "true" ]; then \
+        curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+            https://antigravity.google/cli/install.sh \
+            | bash -s -- --dir /usr/local/bin; \
+        chmod +x /usr/local/bin/agy; \
+        rm -rf /root/.cache/antigravity; \
+    fi
 
 # 4. Install Google Cloud CLI for GCP Cloud Batch GCS staging (optional)
 RUN set -eux; \

@@ -40,6 +40,7 @@ jobs:
           echo "gemini_cli_version=${GEMINI_CLI_VERSION}" >> "$GITHUB_OUTPUT"
           echo "install_gemini_api_cli=${INSTALL_GEMINI_API_CLI}" >> "$GITHUB_OUTPUT"
           echo "gemini_api_cli_version=${GEMINI_API_CLI_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "install_agy_cli=${INSTALL_AGY_CLI}" >> "$GITHUB_OUTPUT"
           echo "install_gcloud=${INSTALL_GCLOUD}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
@@ -61,6 +62,7 @@ jobs:
             GEMINI_CLI_VERSION=${{ steps.ver.outputs.gemini_cli_version }}
             INSTALL_GEMINI_API_CLI=${{ steps.ver.outputs.install_gemini_api_cli }}
             GEMINI_API_CLI_VERSION=${{ steps.ver.outputs.gemini_api_cli_version }}
+            INSTALL_AGY_CLI=${{ steps.ver.outputs.install_agy_cli }}
             INSTALL_GCLOUD=${{ steps.ver.outputs.install_gcloud }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

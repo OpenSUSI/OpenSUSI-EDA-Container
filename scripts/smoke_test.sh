@@ -68,7 +68,12 @@ quit
 EOF
 ngspice -b "${TMPD}/rc.sp" | tee "${TMPD}/ngspice.log" | grep -q "v(out)"
 
-echo "=== Smoke Test: gemini & gemini-api CLI help ==="
+echo "=== Smoke Test: agy, gemini & gemini-api CLI help ==="
+if command -v agy >/dev/null 2>&1; then
+    agy --version || true
+    agy --help | head -n 45
+    echo "  OK: agy CLI verified"
+fi
 if command -v gemini >/dev/null 2>&1; then
     gemini --help >/dev/null 2>&1
     echo "  OK: gemini --help succeeded"

@@ -143,6 +143,62 @@ EOF
                 --command-timeout "${cmd_timeout}"
             ;;
 
+        agy-cli)
+            if [[ -z "${PROJECT_DIR:-}" ]]; then
+                echo "ERROR: FLOW_MODE=agy-cli requires PROJECT_DIR (e.g. designs/my_chip)." >&2
+                return 2
+            fi
+            if ! command -v agy >/dev/null 2>&1; then
+                echo "ERROR: 'agy' CLI not found in container image." >&2
+                return 2
+            fi
+            local project_id
+            project_id="$(basename "${PROJECT_DIR}")"
+            mkdir -p "output/${project_id}/logs" "output/${project_id}/reports"
+
+            # Configure API-key provider when GEMINI_API_KEY is supplied (otherwise use ADC / Enterprise)
+            if [[ -n "${GEMINI_API_KEY:-}" && ! -f "${HOME}/.gemini/antigravity-cli/settings.json" ]]; then
+                mkdir -p "${HOME}/.gemini/antigravity-cli"
+                printf '{"modelProvider":"gemini"}\n' > "${HOME}/.gemini/antigravity-cli/settings.json"
+            fi
+
+            local instruction="${AGY_INSTRUCTION:-Implement the chip design from ${PROJECT_DIR}/docs/design-spec.md and achieve PASS across all 10 sign-off gates.}"
+            local print_timeout="${AGY_PRINT_TIMEOUT:-20m}"
+            local prompt
+            prompt=$(cat <<EOF
+You are operating inside the OpenSUSI Aggregation Site workspace via Antigravity CLI headless mode.
+Target project directory: ${PROJECT_DIR}
+
+Mandatory rules:
+1. Read AGENTS.md, tools/versions.yaml, and all relevant skills under .agents/skills/*/SKILL.md before writing code.
+2. Read ${PROJECT_DIR}/docs/design-spec.md and ${PROJECT_DIR}/design.yaml.
+3. ONLY create or edit files inside ${PROJECT_DIR}/. NEVER edit .github/, tools/, .agents/, .gemini/, platform/, shuttle/, or other designs/.
+4. Run 'bash platform/flow/run_all.sh --project ${PROJECT_DIR}' and iterate on RTL, constraints, or testbench until ${PROJECT_DIR}/reports/summary.json reports "overall_status": "PASS" across all 10 gates.
+5. Never waive or bypass DRC, LVS, Precheck, IP62, or testbench failures.
+
+User instruction:
+${instruction}
+EOF
+)
+            echo "=== [FLOW_MODE=agy-cli] Running Antigravity CLI Headless ==="
+            echo "  Project       : ${PROJECT_DIR}"
+            echo "  Print Timeout : ${print_timeout}"
+            local agy_rc=0
+            agy -p "${prompt}" \
+                --dangerously-skip-permissions \
+                --output-format stream-json \
+                --print-timeout "${print_timeout}" \
+                2>&1 | tee "output/${project_id}/logs/agy_cli.jsonl" || agy_rc=$?
+            echo "  agy CLI exited with code ${agy_rc}."
+            if [[ -f "platform/flow/run_all.sh" ]]; then
+                echo "=== [FLOW_MODE=agy-cli] Running Final Sign-Off Verification ==="
+                local flow_rc=0
+                bash platform/flow/run_all.sh --project "${PROJECT_DIR}" || flow_rc=$?
+                return "${flow_rc}"
+            fi
+            return "${agy_rc}"
+            ;;
+
         agy-design)
             if [[ -z "${PROJECT_DIR:-}" ]]; then
                 echo "ERROR: FLOW_MODE=agy-design requires PROJECT_DIR (e.g. designs/my_chip)." >&2
@@ -214,7 +270,7 @@ PY
             ;;
 
         *)
-            echo "ERROR: Unsupported FLOW_MODE '${mode}'. Expected: signoff | ai-design | agy-design | agy-worker | shuttle-assemble." >&2
+            echo "ERROR: Unsupported FLOW_MODE '${mode}'. Expected: signoff | ai-design | agy-cli | agy-design | agy-worker | shuttle-assemble." >&2
             return 2
             ;;
     esac
